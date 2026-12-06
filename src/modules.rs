@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use modular_agent_core::{
     AsModule, Error, ModularAgent, Module, ModuleContext, ModuleData, ModuleOutput, ModuleSpec,
-    Result, Value, async_trait, modular_agent,
+    Resource, ResourceOptions, Result, Value, async_trait, modular_agent,
 };
 use serde_json::Value as Json;
 
@@ -28,26 +28,9 @@ static CONFIG_TYPESAFE_API_BASE: &str = "typesafe_api_base";
 /// Name under which single-question modules submit their one question.
 const SINGLE_QUESTION: &str = "answer";
 
-// ---------------------------------------------------------------------------
-// Client caching (keyed by base URL + API key)
-// ---------------------------------------------------------------------------
-
-static CLIENT_MAP: OnceLock<Mutex<BTreeMap<String, TypeSafeClient>>> = OnceLock::new();
-
-fn get_client_map() -> &'static Mutex<BTreeMap<String, TypeSafeClient>> {
-    CLIENT_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn get_cached_client(base_url: &str, api_key: &str) -> Result<TypeSafeClient> {
-    let key = format!("{}\0{}", base_url, api_key);
-    let mut map = get_client_map().lock().unwrap();
-    if let Some(client) = map.get(&key) {
-        return Ok(client.clone());
-    }
-    let client = TypeSafeClient::new(base_url, api_key)?;
-    map.insert(key, client.clone());
-    Ok(client)
-}
+/// How long the client outlives its last user: a module takes it for one
+/// request.
+const CLIENT_IDLE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Global config helpers
@@ -76,10 +59,17 @@ fn get_api_base(ma: &ModularAgent) -> String {
         .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
 }
 
-fn build_client(ma: &ModularAgent) -> Result<TypeSafeClient> {
+/// The client for the configured base URL and API key, shared by the modules
+/// that use them.
+async fn build_client(ma: &ModularAgent) -> Result<Resource<TypeSafeClient>> {
     let api_key = get_api_key(ma)?;
     let base_url = get_api_base(ma);
-    get_cached_client(&base_url, &api_key)
+    ma.resource_with(
+        (base_url.clone(), api_key.clone()),
+        ResourceOptions::new().idle(CLIENT_IDLE),
+        || async move { TypeSafeClient::new(&base_url, &api_key) },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -108,7 +98,7 @@ async fn call_system_one(
     questions: BTreeMap<String, Question>,
     model: String,
 ) -> Result<SystemOneResponse> {
-    let client = build_client(ma)?;
+    let client = build_client(ma).await?;
     let request = SystemOneRequest {
         state: state.to_json(),
         questions,
